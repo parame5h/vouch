@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build & cache
+artifacts/
+cache/
+typechain-types/
+coverage/
+frontend/.next/
+frontend/out/
+
+# Environment
+.env
+frontend/.env.local
+
+# Playwright test outputs
+playwright-report/
+test-results/
+frontend/playwright-report/
+frontend/test-results/
+blob-report/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log
