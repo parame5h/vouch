@@ -5,6 +5,9 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
+/// @title LockstepEscrow
+/// @notice Non-custodial single-token ERC-20 freelance escrow with arbiter opt-in,
+///         delivery locks, review-window auto-release, and a 50/50 timeout fallback.
 contract LockstepEscrow is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -30,6 +33,7 @@ contract LockstepEscrow is ReentrancyGuard {
         uint64 submittedAt;
         uint64 disputedAt;
         Status status;
+        bool arbiterAccepted;
         string deliverableUrl;
     }
 
@@ -46,6 +50,7 @@ contract LockstepEscrow is ReentrancyGuard {
         address token,
         uint256 amount
     );
+    event ArbiterAccepted(uint256 indexed id, address indexed arbiter);
     event JobAccepted(uint256 indexed id, address indexed freelancer);
     event WorkSubmitted(uint256 indexed id, string deliverableUrl, uint64 submittedAt);
     event EscrowCompleted(uint256 indexed id, uint256 freelancerPayout, uint256 clientRefund);
@@ -64,6 +69,8 @@ contract LockstepEscrow is ReentrancyGuard {
     error InvalidDuration();
     error Unauthorized();
     error InvalidStatus();
+    error ArbiterNotAccepted();
+    error ArbiterAlreadyAccepted();
     error DeadlineNotPassed();
     error ReviewWindowExpired();
     error ReviewWindowActive();
@@ -84,7 +91,9 @@ contract LockstepEscrow is ReentrancyGuard {
         uint64 reviewPeriod,
         uint64 disputeTimeout
     ) external nonReentrant returns (uint256 id) {
-        if (freelancer == address(0) || arbiter == address(0)) revert InvalidAddress();
+        if (freelancer == address(0) || arbiter == address(0)) {
+            revert InvalidAddress();
+        }
         if (freelancer == msg.sender || arbiter == msg.sender || arbiter == freelancer) {
             revert InvalidAddress();
         }
@@ -93,6 +102,7 @@ contract LockstepEscrow is ReentrancyGuard {
             revert InvalidDuration();
         }
 
+        // Measure received balance to protect accounting even if deployed with a fee-on-transfer token.
         uint256 balanceBefore = IERC20(paymentToken).balanceOf(address(this));
         IERC20(paymentToken).safeTransferFrom(msg.sender, address(this), amount);
         uint256 received = IERC20(paymentToken).balanceOf(address(this)) - balanceBefore;
@@ -114,6 +124,7 @@ contract LockstepEscrow is ReentrancyGuard {
             submittedAt: 0,
             disputedAt: 0,
             status: Status.Funded,
+            arbiterAccepted: false,
             deliverableUrl: ""
         });
 
@@ -124,10 +135,22 @@ contract LockstepEscrow is ReentrancyGuard {
         emit EscrowCreated(id, msg.sender, freelancer, arbiter, paymentToken, received);
     }
 
+    function acceptArbiter(uint256 id) external {
+        Escrow storage e = escrows[id];
+        if (msg.sender != e.arbiter) revert Unauthorized();
+        if (e.status != Status.Funded) revert InvalidStatus();
+        if (e.arbiterAccepted) revert ArbiterAlreadyAccepted();
+
+        e.arbiterAccepted = true;
+        emit ArbiterAccepted(id, msg.sender);
+    }
+
     function acceptJob(uint256 id) external {
         Escrow storage e = escrows[id];
         if (msg.sender != e.freelancer) revert Unauthorized();
         if (e.status != Status.Funded) revert InvalidStatus();
+        if (!e.arbiterAccepted) revert ArbiterNotAccepted();
+
         e.status = Status.InProgress;
         emit JobAccepted(id, msg.sender);
     }
@@ -135,12 +158,16 @@ contract LockstepEscrow is ReentrancyGuard {
     function cancelEscrow(uint256 id) external nonReentrant {
         Escrow storage e = escrows[id];
         if (msg.sender != e.client) revert Unauthorized();
+
         if (e.status == Status.Funded) {
+            // Client can cancel freely before the freelancer accepts.
         } else if (e.status == Status.InProgress) {
+            // Once work starts, cancellation stays locked until the delivery deadline passes.
             if (block.timestamp <= e.deliveryDeadline) revert DeadlineNotPassed();
         } else {
             revert InvalidStatus();
         }
+
         e.status = Status.Refunded;
         IERC20(e.token).safeTransfer(e.client, e.amount);
         emit EscrowRefunded(id, e.client, e.amount);
@@ -151,9 +178,11 @@ contract LockstepEscrow is ReentrancyGuard {
         if (msg.sender != e.freelancer) revert Unauthorized();
         if (e.status != Status.InProgress) revert InvalidStatus();
         if (bytes(deliverableUrl).length == 0) revert EmptyDeliverable();
+
         e.deliverableUrl = deliverableUrl;
         e.submittedAt = uint64(block.timestamp);
         e.status = Status.Submitted;
+
         emit WorkSubmitted(id, deliverableUrl, e.submittedAt);
     }
 
@@ -163,6 +192,7 @@ contract LockstepEscrow is ReentrancyGuard {
         if (e.status != Status.InProgress && e.status != Status.Submitted) {
             revert InvalidStatus();
         }
+
         e.status = Status.Completed;
         IERC20(e.token).safeTransfer(e.freelancer, e.amount);
         emit EscrowCompleted(id, e.amount, 0);
@@ -173,6 +203,7 @@ contract LockstepEscrow is ReentrancyGuard {
         if (msg.sender != e.freelancer) revert Unauthorized();
         if (e.status != Status.Submitted) revert InvalidStatus();
         if (block.timestamp < e.submittedAt + e.reviewPeriod) revert ReviewWindowActive();
+
         e.status = Status.Completed;
         IERC20(e.token).safeTransfer(e.freelancer, e.amount);
         emit EscrowCompleted(id, e.amount, 0);
@@ -182,7 +213,9 @@ contract LockstepEscrow is ReentrancyGuard {
         Escrow storage e = escrows[id];
         if (msg.sender != e.client && msg.sender != e.freelancer) revert Unauthorized();
         if (e.status != Status.Submitted) revert InvalidStatus();
+        // Block disputes once the review window closes so auto-release cannot be front-run.
         if (block.timestamp >= e.submittedAt + e.reviewPeriod) revert ReviewWindowExpired();
+
         e.status = Status.Disputed;
         e.disputedAt = uint64(block.timestamp);
         emit DisputeRaised(id, msg.sender, e.disputedAt);
@@ -193,11 +226,19 @@ contract LockstepEscrow is ReentrancyGuard {
         if (msg.sender != e.arbiter) revert Unauthorized();
         if (e.status != Status.Disputed) revert InvalidStatus();
         if (freelancerBps > 10_000) revert InvalidSplitBps();
+
         e.status = Status.Completed;
+
         uint256 freelancerPayout = (e.amount * freelancerBps) / 10_000;
         uint256 clientRefund = e.amount - freelancerPayout;
-        if (freelancerPayout > 0) IERC20(e.token).safeTransfer(e.freelancer, freelancerPayout);
-        if (clientRefund > 0) IERC20(e.token).safeTransfer(e.client, clientRefund);
+
+        if (freelancerPayout > 0) {
+            IERC20(e.token).safeTransfer(e.freelancer, freelancerPayout);
+        }
+        if (clientRefund > 0) {
+            IERC20(e.token).safeTransfer(e.client, clientRefund);
+        }
+
         emit DisputeResolved(id, msg.sender, freelancerBps, freelancerPayout, clientRefund);
         emit EscrowCompleted(id, freelancerPayout, clientRefund);
     }
@@ -207,11 +248,19 @@ contract LockstepEscrow is ReentrancyGuard {
         if (msg.sender != e.client && msg.sender != e.freelancer) revert Unauthorized();
         if (e.status != Status.Disputed) revert InvalidStatus();
         if (block.timestamp < e.disputedAt + e.disputeTimeout) revert DisputeTimeoutActive();
+
         e.status = Status.Completed;
+
         uint256 freelancerPayout = e.amount / 2;
         uint256 clientRefund = e.amount - freelancerPayout;
-        if (freelancerPayout > 0) IERC20(e.token).safeTransfer(e.freelancer, freelancerPayout);
-        if (clientRefund > 0) IERC20(e.token).safeTransfer(e.client, clientRefund);
+
+        if (freelancerPayout > 0) {
+            IERC20(e.token).safeTransfer(e.freelancer, freelancerPayout);
+        }
+        if (clientRefund > 0) {
+            IERC20(e.token).safeTransfer(e.client, clientRefund);
+        }
+
         emit EscrowCompleted(id, freelancerPayout, clientRefund);
     }
 
