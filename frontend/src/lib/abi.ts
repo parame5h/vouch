@@ -21,6 +21,16 @@ export const MOCK_USDC_ABI = [
   },
   {
     type: "function",
+    name: "allowance",
+    inputs: [
+      { name: "owner", type: "address" },
+      { name: "spender", type: "address" },
+    ],
+    outputs: [{ name: "", type: "uint256" }],
+    stateMutability: "view",
+  },
+  {
+    type: "function",
     name: "approve",
     inputs: [
       { name: "spender", type: "address" },
